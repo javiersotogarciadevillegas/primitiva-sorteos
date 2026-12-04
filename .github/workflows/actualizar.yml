@@ -1,0 +1,29 @@
+# Baja los sorteos nuevos de La Primitiva los martes, viernes y domingos por la mañana
+# (después de los sorteos del lunes, jueves y sábado) y guarda sorteos.json si ha cambiado.
+# También se puede lanzar a mano: pestaña «Actions» → «Actualizar sorteos» → «Run workflow».
+name: Actualizar sorteos
+
+on:
+  schedule:
+    - cron: "17 7 * * 0,2,5"   # hora UTC (8:17 en invierno y 9:17 en verano, hora de España)
+    - cron: "47 19 * * 0,2,5"  # y otra vez por la tarde, por si por la mañana no estaba publicado
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bajar los sorteos
+        run: python3 actualizar.py
+      - name: Guardar si hay sorteos nuevos
+        run: |
+          if git diff --quiet -- sorteos.json; then echo "No hay sorteos nuevos."; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sorteos.json
+          git commit -m "Sorteos actualizados ($(date +%d/%m/%Y))"
+          git push
