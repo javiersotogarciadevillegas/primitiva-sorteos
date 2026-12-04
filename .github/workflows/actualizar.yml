@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Bajar los sorteos
         run: python3 actualizar.py
-      - name: Bajar los premios (acertantes de cada categoría) de la web oficial
+      - name: Bajar los premios (acertantes de cada categoría) (página de resultados de TuLotero)
         continue-on-error: true
         run: python3 premios.py
       - name: Guardar si hay sorteos nuevos

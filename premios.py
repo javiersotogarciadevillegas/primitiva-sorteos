@@ -1,79 +1,100 @@
-"""Baja el escrutinio (acertantes y premio de cada categoría) de cada sorteo de La Primitiva
-de la web oficial de Loterías y Apuestas del Estado y lo guarda en premios.json.
+"""Baja el escrutinio (acertantes y premio de cada categoría) de los últimos sorteos de La Primitiva
+y lo añade a premios.json, sin borrar nunca lo que ya había.
+
+La web oficial (loteriasyapuestas.es) no deja bajar datos a programas (contesta 403), así que se usa
+la página pública de resultados de TuLotero, que trae los 20 últimos sorteos con su escrutinio.
+Como la tarea se ejecuta 3 veces por semana, el archivo va creciendo sorteo a sorteo.
 
 Formato de premios.json:
-  {"sorteos": {"aaaa-mm-dd": [[categoría, acertantes, premio en euros], ...]},
-   "meses": ["aaaa-mm", ...]}   <- meses ya bajados (para no repetirlos)
-Cada vez baja los 2 últimos meses (por si hay sorteos nuevos) y, además, hasta MAX_MESES meses
-antiguos que falten, del más nuevo al más viejo: así el histórico se completa poco a poco.
+  {"sorteos": {"aaaa-mm-dd": [[categoría, acertantes, premio en euros], ...]}}
 """
-import datetime, json, pathlib, sys, time, urllib.request
+import datetime, json, pathlib, re, sys, urllib.request
+from zoneinfo import ZoneInfo
 
 AQUI = pathlib.Path(__file__).parent
 ARCHIVO = AQUI / "premios.json"
-URL = ("https://www.loteriasyapuestas.es/servicios/buscadorSorteos?game_id=LAPR&celebrados=true"
-       "&fechaInicioInclusiva={}&fechaFinInclusiva={}")
-MAX_MESES = 120
-PRIMER_MES = datetime.date(1985, 10, 1)
+URL = "https://tulotero.es/resultados-primitiva/"
+MADRID = ZoneInfo("Europe/Madrid")
 
-def num(x):
+# Nombre de cada categoría, igual venga de donde venga
+CATEGORIAS = [
+    (r"^\s*esp", "Especial (6 + reintegro)"),
+    (r"^\s*1", "1ª (6 aciertos)"),
+    (r"^\s*2", "2ª (5 + complementario)"),
+    (r"^\s*3", "3ª (5 aciertos)"),
+    (r"^\s*4", "4ª (4 aciertos)"),
+    (r"^\s*5", "5ª (3 aciertos)"),
+    (r"^\s*reint", "Reintegro"),
+]
+
+
+def nombre_categoria(txt):
+    for patron, nombre in CATEGORIAS:
+        if re.search(patron, txt, re.I):
+            return nombre
+    return None
+
+
+def numero_es(txt):
+    """'100.986,89' -> 100986.89 ;  '89.993' -> 89993"""
+    t = str(txt).replace("€", "").replace(" ", "").replace(".", "").replace(",", ".")
     try:
-        return float(str(x).replace(",", ".")) if "." in str(x) or "," in str(x) else int(x)
-    except (TypeError, ValueError):
+        x = float(t)
+    except ValueError:
         return None
+    return int(x) if x == int(x) else x
 
-def bajar_mes(primero):
-    ultimo = (primero.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) - datetime.timedelta(days=1)
-    pet = urllib.request.Request(URL.format(primero.strftime("%Y%m%d"), ultimo.strftime("%Y%m%d")),
-                                 headers={"User-Agent": "primitiva-sorteos (GitHub Actions)", "Accept": "application/json"})
-    with urllib.request.urlopen(pet, timeout=60) as r:
-        datos = json.loads(r.read().decode("utf-8"))
+
+def leer_pagina(html):
+    i = html.find('console.log({"resultados"')
+    if i < 0:
+        raise ValueError("no encuentro los resultados en la página (¿ha cambiado la web?)")
+    datos, _ = json.JSONDecoder().raw_decode(html[i + len("console.log("):])
     res = {}
-    for s in datos:
-        fecha = str(s.get("fecha_sorteo", ""))[:10]
-        cats = []
-        for e in s.get("escrutinio") or []:
-            nombre = str(e.get("tipo") or e.get("categoria") or "").strip()
-            cats.append([nombre, num(e.get("ganadores")), num(e.get("premio"))])
-        if len(fecha) == 10 and cats:
+    for s in datos.get("resultados", []):
+        try:
+            fecha = datetime.datetime.fromtimestamp(s["fecha"] / 1000, MADRID).date().isoformat()
+            filas = s["tablaEscrutinio"]["rows"]
+        except (KeyError, TypeError):
+            continue
+        cats, vistos = [], set()
+        for fila in filas:
+            campos = [str(c.get("label", "")) for c in fila.get("fields", [])]
+            if len(campos) < 3:
+                continue
+            nombre = nombre_categoria(campos[0])
+            if nombre in vistos:  # empieza otra tabla (Joker): se acabó
+                break
+            if not nombre:
+                continue
+            vistos.add(nombre)
+            cats.append([nombre, numero_es(campos[1]), numero_es(campos[2])])
+            if nombre == "Reintegro":
+                break
+        if len(cats) >= 6:
             res[fecha] = cats
     return res
 
-def meses_hasta_hoy():
-    m, hoy, lista = PRIMER_MES, datetime.date.today(), []
-    while m <= hoy:
-        lista.append(m)
-        m = (m.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
-    return lista
 
 def main():
-    todo = json.loads(ARCHIVO.read_text(encoding="utf-8")) if ARCHIVO.exists() else {"sorteos": {}, "meses": []}
-    hechos = set(todo["meses"])
-    meses = meses_hasta_hoy()
-    recientes = meses[-2:]
-    viejos = [m for m in reversed(meses[:-2]) if m.strftime("%Y-%m") not in hechos][:MAX_MESES]
-    bien = mal = 0
-    for m in recientes + viejos:
-        try:
-            nuevos = bajar_mes(m)
-        except Exception as e:  # la web oficial a veces no contesta: se intenta la próxima vez
-            mal += 1
-            print(f"{m:%Y-%m}: no se ha podido ({e})")
-            if mal >= 3 and bien == 0:
-                break
-            continue
-        bien += 1
-        todo["sorteos"].update(nuevos)
-        if m not in recientes:
-            hechos.add(m.strftime("%Y-%m"))
-        print(f"{m:%Y-%m}: {len(nuevos)} sorteos con premios")
-        time.sleep(1)
-    todo["meses"] = sorted(hechos)
-    todo["sorteos"] = dict(sorted(todo["sorteos"].items()))
-    ARCHIVO.write_text(json.dumps(todo, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"premios.json: {len(todo['sorteos'])} sorteos con premios. Meses bien: {bien}, mal: {mal}")
-    if bien == 0:
-        sys.exit("La web oficial no ha dejado bajar nada.")
+    todo = json.loads(ARCHIVO.read_text(encoding="utf-8")) if ARCHIVO.exists() and ARCHIVO.stat().st_size else {}
+    sorteos = todo.get("sorteos", {})
+    if len(sys.argv) > 1:  # para probar con una página guardada
+        html = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+    else:
+        pet = urllib.request.Request(URL, headers={"User-Agent": "Mozilla/5.0 (primitiva-sorteos)"})
+        with urllib.request.urlopen(pet, timeout=60) as r:
+            html = r.read().decode("utf-8")
+    nuevos = leer_pagina(html)
+    if not nuevos:
+        sys.exit("No he sacado ningún sorteo con premios de la página.")
+    antes = len(sorteos)
+    sorteos.update(nuevos)
+    salida = {"sorteos": dict(sorted(sorteos.items()))}
+    ARCHIVO.write_text(json.dumps(salida, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    print(f"Leídos {len(nuevos)} sorteos ({min(nuevos)} a {max(nuevos)}). "
+          f"premios.json: {len(salida['sorteos'])} sorteos ({len(salida['sorteos']) - antes} nuevos).")
+
 
 if __name__ == "__main__":
     main()
